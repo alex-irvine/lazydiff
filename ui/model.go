@@ -15,6 +15,7 @@ import (
 	"github.com/alex-irvine/lazydiff/delta"
 	"github.com/alex-irvine/lazydiff/diff"
 	"github.com/alex-irvine/lazydiff/git"
+	"github.com/alex-irvine/lazydiff/phase"
 	"github.com/alex-irvine/lazydiff/pr"
 	"github.com/alex-irvine/lazydiff/prompt"
 	"github.com/alex-irvine/lazydiff/version"
@@ -47,12 +48,13 @@ type Focus int
 const (
 	FocusTree Focus = iota
 	FocusDiff
-	FocusAnalysis
+	FocusNotes
 )
 
 type SnapshotLoader interface {
 	Snapshot(context.Context, git.Mode) (git.Snapshot, error)
-	SnapshotBranch(context.Context, string) (git.Snapshot, error)
+	// SnapshotBranch diffs a branch against base; "" means the default branch.
+	SnapshotBranch(ctx context.Context, branch, base string) (git.Snapshot, error)
 	SnapshotPR(context.Context, int) (git.Snapshot, error)
 }
 
@@ -81,13 +83,10 @@ type PRReviewer interface {
 	DeleteBranch(context.Context, string) error
 }
 
-type analysisResult struct {
-	Text       string
-	Diagnostic string
-	Stale      bool
-	Active     bool
-	Started    time.Time
-	Error      error
+// PhaseNotes finds the phase walkthrough written for a branch;
+// *phase.Finder satisfies it.
+type PhaseNotes interface {
+	Find(branch string) (phase.Walkthrough, bool)
 }
 
 type Model struct {
@@ -118,16 +117,13 @@ type Model struct {
 	termH            int
 	focus            Focus
 	diffScroll       int
-	analysisScroll   int
+	notesScroll      int
 	diffText         string
 	diffWarn         error
 	diffStyled       bool
-	results          map[string]*analysisResult
-	lastAnalysisKey  string
-	lastAnalysisPath string
-	lastAnalysisHunk string
-	requests         map[string]context.CancelFunc
-	requestSeq       uint64
+	notes            PhaseNotes
+	phase            *phase.Walkthrough // walkthrough for the branch on screen; nil when it has none
+	againstMain      bool               // b: diff a phase branch against the default branch, not its ticket branch
 	status           string
 	showHelp         bool
 	showUpdateModal  bool
@@ -136,35 +132,23 @@ type Model struct {
 	updateError      error
 	updateManual     bool
 	updateStatus     string
-	send             func(tea.Msg)
-	spinnerFrame     int
-	spinnerActive    bool
 	searchActive     bool
 	searchQuery      string
 	searchFilter     *regexp.Regexp
 }
 
-type snapshotMsg struct{ Snapshot git.Snapshot }
+type snapshotMsg struct {
+	Snapshot git.Snapshot
+	Phase    *phase.Walkthrough
+}
 type snapshotErrorMsg struct{ Err error }
 type deltaMsg struct {
 	Content string
 	Styled  bool
 	Warning error
 }
-type analysisOutputMsg struct {
-	Key        string
-	Text       string
-	Diagnostic bool
-}
-type analysisDoneMsg struct {
-	Key   string
-	Seq   uint64
-	Text  string
-	Error error
-}
 type refreshMsg struct{}
 type refreshTickMsg struct{}
-type spinnerTickMsg struct{}
 type updateResultMsg struct {
 	HasUpdate bool
 	Version   string
@@ -209,6 +193,7 @@ type prsLoadedMsg struct {
 type prDiffLoadedMsg struct {
 	Number   int
 	Snapshot git.Snapshot
+	Phase    *phase.Walkthrough
 	Err      error
 }
 
@@ -226,12 +211,11 @@ type Renderer interface {
 	Render(context.Context, string, int) delta.Result
 }
 
-func NewModel(repo git.Repository, cfg config.Config, loader SnapshotLoader, renderer Renderer, runner agent.Runner, templates prompt.Templates, mutator Mutator, opener pr.Opener, prReviewer PRReviewer) Model {
+func NewModel(repo git.Repository, cfg config.Config, loader SnapshotLoader, renderer Renderer, runner agent.Runner, templates prompt.Templates, mutator Mutator, opener pr.Opener, prReviewer PRReviewer, notes PhaseNotes) Model {
 	return Model{
 		repo: repo, cfg: cfg, loader: loader, renderer: renderer, runner: runner, templates: templates,
-		mutator: mutator, opener: opener, prReviewer: prReviewer,
+		mutator: mutator, opener: opener, prReviewer: prReviewer, notes: notes,
 		mode: git.WorkingTree, treeMode: TreeModeWorktree, tree: NewTree(nil), focus: FocusTree,
-		results: make(map[string]*analysisResult), requests: make(map[string]context.CancelFunc),
 		status: "loading repository",
 	}
 }
@@ -242,8 +226,6 @@ type TeaModel struct {
 
 func NewTeaModel(model Model) *TeaModel { return &TeaModel{model: model} }
 
-func (t *TeaModel) SetSend(send func(tea.Msg)) { t.model.SetSend(send) }
-
 func (t *TeaModel) Init() tea.Cmd { return t.model.Init() }
 
 func (t *TeaModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -253,8 +235,6 @@ func (t *TeaModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (t *TeaModel) View() string { return t.model.View() }
-
-func (m *Model) SetSend(send func(tea.Msg)) { m.send = send }
 
 func (m Model) Init() tea.Cmd {
 	return tea.Batch(m.refreshCmd(), m.loadBranchesCmd(), checkUpdateCmd(true))
@@ -277,14 +257,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, m.refreshCmd()
 	case refreshMsg, refreshTickMsg:
 		return m, m.refreshCmd()
-	case spinnerTickMsg:
-		if !m.anyAnalysisActive() {
-			m.spinnerActive = false
-			return m, nil
-		}
-		m.spinnerFrame++
-		return m, spinnerCmd()
 	case snapshotMsg:
+		m.phase = message.Phase
 		changed := m.applySnapshot(message.Snapshot)
 		if changed {
 			return m, tea.Batch(m.renderSelectedCmd(), tickCmd())
@@ -329,6 +303,7 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		if m.prSelector != nil {
 			m.prSelector.diffCache[message.Number] = message.Snapshot
 		}
+		m.phase = message.Phase
 		changed := m.applySnapshot(message.Snapshot)
 		m.treeMode = TreeModePRDiff
 		if changed {
@@ -363,44 +338,6 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 			m.status = "delta fallback: " + message.Warning.Error()
 		} else {
 			m.status = "delta active"
-		}
-		return m, nil
-	case analysisOutputMsg:
-		result := m.results[message.Key]
-		if result == nil {
-			result = &analysisResult{Active: true}
-			m.results[message.Key] = result
-		}
-		if message.Diagnostic {
-			if strings.TrimSpace(message.Text) != "" {
-				result.Diagnostic = message.Text
-			}
-			return m, nil
-		}
-		if result.Text != "" {
-			result.Text += "\n"
-		}
-		result.Text += message.Text
-		return m, nil
-	case analysisDoneMsg:
-		if cancel := m.requests[message.Key]; cancel != nil {
-			delete(m.requests, message.Key)
-		}
-		result := m.results[message.Key]
-		if result == nil {
-			result = &analysisResult{}
-			m.results[message.Key] = result
-		}
-		if message.Text != "" {
-			result.Text = message.Text
-		}
-		result.Active = false
-		result.Error = message.Error
-		if message.Error != nil && message.Error != context.Canceled {
-			m.status = "agent error: " + message.Error.Error()
-		}
-		if resultKeySnapshot(message.Key) != m.snapshot.ID {
-			result.Stale = true
 		}
 		return m, nil
 	case updateResultMsg:
@@ -495,18 +432,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 func (m *Model) applySnapshot(snapshot git.Snapshot) bool {
-	oldID := m.snapshot.ID
-	changed := oldID != snapshot.ID
+	changed := m.snapshot.ID != snapshot.ID
 	m.snapshot, m.haveSnap = snapshot, true
 	m.tree.SetFiles(snapshot.Files)
 	if changed {
 		m.diffScroll = 0
-		m.analysisScroll = 0
-		for key, result := range m.results {
-			if resultKeySnapshot(key) == oldID {
-				result.Stale = true
-			}
-		}
+		m.notesScroll = 0
 	}
 	m.status = fmt.Sprintf("%s · %d files", snapshot.Mode, len(snapshot.Files))
 	return changed
@@ -695,14 +626,14 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 			m.worktreeSelector.Move(-1)
 		} else if m.focus == FocusTree {
 			m = m.moveTreeSelection(-1)
-			m.diffScroll = 0
+			m.diffScroll, m.notesScroll = 0, 0
 			return m, m.renderSelectedCmd()
 		}
 		if m.focus == FocusDiff && m.diffScroll > 0 {
 			m.diffScroll--
 		}
-		if m.focus == FocusAnalysis && m.analysisScroll > 0 {
-			m.analysisScroll--
+		if m.focus == FocusNotes {
+			m = m.scrollNotes(-1)
 		}
 	case "down", "j":
 		if m.focus == FocusTree && m.treeMode == TreeModePRSelector && m.prSelector != nil {
@@ -715,14 +646,14 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 			m.worktreeSelector.Move(1)
 		} else if m.focus == FocusTree {
 			m = m.moveTreeSelection(1)
-			m.diffScroll = 0
+			m.diffScroll, m.notesScroll = 0, 0
 			return m, m.renderSelectedCmd()
 		}
 		if m.focus == FocusDiff {
 			m.diffScroll++
 		}
-		if m.focus == FocusAnalysis {
-			m.analysisScroll++
+		if m.focus == FocusNotes {
+			m = m.scrollNotes(1)
 		}
 	case "enter":
 		if m.focus == FocusTree && m.treeMode == TreeModeBranchSelector && m.branchSelector != nil {
@@ -746,7 +677,7 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 				m.worktreeSelector.Select(name)
 				m.selectedWorktree = m.worktreeSelector.SelectedPath()
 				m.treeMode = TreeModeWorktreeDiff
-				return m, m.loadWorktreeSnapshotCmd(m.selectedWorktree)
+				return m, m.refreshCmd()
 			}
 		}
 	case " ":
@@ -760,13 +691,13 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 	case "h":
 		if m.focus == FocusTree {
 			m.tree.CollapseOrParent()
-			m.diffScroll = 0
+			m.diffScroll, m.notesScroll = 0, 0
 			return m, m.renderSelectedCmd()
 		}
 	case "l":
 		if m.focus == FocusTree {
 			m.tree.ExpandOrDescend()
-			m.diffScroll = 0
+			m.diffScroll, m.notesScroll = 0, 0
 			return m, m.renderSelectedCmd()
 		}
 	case "[":
@@ -808,7 +739,7 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 	case "2":
 		m.focus = FocusDiff
 	case "3":
-		m.focus = FocusAnalysis
+		m.focus = FocusNotes
 	case "a":
 		if pendingG && m.focus == FocusTree && m.treeMode == TreeModePRDiff && m.prSelector != nil && m.prSelector.selectedPR != nil {
 			num := m.prSelector.selectedPR.Number
@@ -816,7 +747,8 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 			m.confirm = NewConfirmDialog(ApproveDialog, fmt.Sprintf("Approve PR #%d (%s)", num, title))
 			return m, nil
 		}
-		return m, m.withSpinner(m.startAnalysis(true))
+	case "b":
+		return m.toggleDiffBase()
 	case "/":
 		if m.focus == FocusTree {
 			m.searchActive = true
@@ -824,8 +756,6 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 			m.searchFilter = nil
 			return m, nil
 		}
-	case "x":
-		m.cancelActive()
 	case "c":
 		if m.treeMode == TreeModeWorktree && len(m.tree.StagingPlan()) > 0 {
 			return m, m.startCommitCmd()
@@ -901,15 +831,15 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 		if m.focus == FocusDiff {
 			m.diffScroll = 0
 		}
-		if m.focus == FocusAnalysis {
-			m.analysisScroll = 0
+		if m.focus == FocusNotes {
+			m = m.scrollNotesTo(0)
 		}
 	case "G":
 		if m.focus == FocusDiff {
 			m.diffScroll = max(0, len(delta.Lines(m.diffText))-m.layout.Code.H+3)
 		}
-		if m.focus == FocusAnalysis {
-			m.analysisScroll = max(0, len(m.analysisLines())-m.layout.Agent.H+3)
+		if m.focus == FocusNotes {
+			m = m.scrollNotesTo(-1)
 		}
 	case "u":
 		if m.showUpdateModal {
@@ -952,7 +882,6 @@ func (m Model) updateKey(key tea.KeyMsg) (Model, tea.Cmd) {
 			m.treeMode = TreeModeWorktree
 		}
 	case "q", "ctrl+c":
-		m.cancelActive()
 		return m, tea.Quit
 	}
 	return m, nil
@@ -963,36 +892,42 @@ func (m Model) refreshCmd() tea.Cmd {
 		// Route through prDiffLoadedMsg (not a bare snapshotMsg) so its
 		// handler refreshes prSelector.diffCache[num] too — otherwise a
 		// stale cache entry would resurface on the next h → enter.
-		loader := m.loader
-		num := m.prSelector.selectedPR.Number
+		loader, notes := m.loader, m.notes
+		num, head := m.prSelector.selectedPR.Number, m.prSelector.selectedPR.HeadRefName
 		return func() tea.Msg {
 			snapshot, err := loader.SnapshotPR(context.Background(), num)
 			if err != nil {
 				return prDiffLoadedMsg{Number: num, Err: err}
 			}
-			return prDiffLoadedMsg{Number: num, Snapshot: snapshot}
+			return prDiffLoadedMsg{Number: num, Snapshot: snapshot, Phase: findPhase(notes, head)}
 		}
 	}
 	if m.treeMode == TreeModeBranchDiff && m.branchSelector != nil && m.branchSelector.selectedBranch != "" {
-		loader := m.loader
+		loader, notes, againstMain := m.loader, m.notes, m.againstMain
 		branch := m.branchSelector.selectedBranch
 		return func() tea.Msg {
-			snapshot, err := loader.SnapshotBranch(context.Background(), branch)
+			walkthrough := findPhase(notes, branch)
+			snapshot, err := loader.SnapshotBranch(context.Background(), branch, phaseBase(walkthrough, againstMain))
 			if err != nil {
 				return snapshotErrorMsg{Err: err}
 			}
-			return snapshotMsg{Snapshot: snapshot}
+			return snapshotMsg{Snapshot: snapshot, Phase: walkthrough}
 		}
 	}
 	if m.treeMode == TreeModeWorktreeDiff && m.selectedWorktree != "" {
-		repo := m.repo
+		repo, notes, againstMain := m.repo, m.notes, m.againstMain
 		path := m.selectedWorktree
 		return func() tea.Msg {
-			snapshot, err := repo.WorktreeSnapshot(context.Background(), path)
+			ctx := context.Background()
+			// Asked on every refresh: the worktree may have moved on to the
+			// next phase's branch since lazydiff listed it.
+			branch, _ := repo.WorktreeBranch(ctx, path)
+			walkthrough := findPhase(notes, branch)
+			snapshot, err := repo.WorktreeSnapshot(ctx, path, phaseBase(walkthrough, againstMain))
 			if err != nil {
 				return snapshotErrorMsg{Err: err}
 			}
-			return snapshotMsg{Snapshot: snapshot}
+			return snapshotMsg{Snapshot: snapshot, Phase: walkthrough}
 		}
 	}
 	loader, mode := m.loader, m.mode
@@ -1008,15 +943,47 @@ func (m Model) refreshCmd() tea.Cmd {
 	}
 }
 
-func (m Model) loadWorktreeSnapshotCmd(path string) tea.Cmd {
-	repo := m.repo
-	return func() tea.Msg {
-		snapshot, err := repo.WorktreeSnapshot(context.Background(), path)
-		if err != nil {
-			return snapshotErrorMsg{Err: err}
-		}
-		return snapshotMsg{Snapshot: snapshot}
+// findPhase returns the walkthrough written for branch, or nil.
+func findPhase(notes PhaseNotes, branch string) *phase.Walkthrough {
+	if notes == nil || branch == "" {
+		return nil
 	}
+	walkthrough, ok := notes.Find(branch)
+	if !ok {
+		return nil
+	}
+	return &walkthrough
+}
+
+// phaseBase is what a phase branch is diffed against: its ticket branch, so
+// the files match the walkthrough's notes, unless b switched to the default
+// branch. "" means the default branch.
+func phaseBase(walkthrough *phase.Walkthrough, againstMain bool) string {
+	if walkthrough == nil || againstMain {
+		return ""
+	}
+	return walkthrough.Base
+}
+
+// toggleDiffBase switches a phase branch's diff between its ticket branch and
+// the default branch. It applies to the branch and worktree views, where
+// lazydiff chooses the base; a PR's base is fixed by GitHub.
+func (m Model) toggleDiffBase() (Model, tea.Cmd) {
+	if m.treeMode != TreeModeBranchDiff && m.treeMode != TreeModeWorktreeDiff {
+		m.status = "b switches the diff base in the branch and worktree views"
+		return m, nil
+	}
+	if m.phase == nil || m.phase.Base == "" {
+		m.status = "no phase walkthrough names a ticket branch for this branch"
+		return m, nil
+	}
+	m.againstMain = !m.againstMain
+	if m.againstMain {
+		m.status = "diffing against the default branch"
+	} else {
+		m.status = "diffing against ticket branch " + m.phase.Base
+	}
+	return m, m.refreshCmd()
 }
 
 func (m Model) openEditorCmd(path string) tea.Cmd {
@@ -1119,9 +1086,10 @@ func (m Model) openSelectedPRCmd() tea.Cmd {
 	if m.prSelector == nil || m.prSelector.selectedPR == nil {
 		return nil
 	}
-	num := m.prSelector.selectedPR.Number
+	num, head := m.prSelector.selectedPR.Number, m.prSelector.selectedPR.HeadRefName
+	notes := m.notes
 	if cached, ok := m.prSelector.diffCache[num]; ok {
-		return func() tea.Msg { return prDiffLoadedMsg{Number: num, Snapshot: cached} }
+		return func() tea.Msg { return prDiffLoadedMsg{Number: num, Snapshot: cached, Phase: findPhase(notes, head)} }
 	}
 	loader := m.loader
 	return func() tea.Msg {
@@ -1129,7 +1097,7 @@ func (m Model) openSelectedPRCmd() tea.Cmd {
 		if err != nil {
 			return prDiffLoadedMsg{Number: num, Err: err}
 		}
-		return prDiffLoadedMsg{Number: num, Snapshot: snapshot}
+		return prDiffLoadedMsg{Number: num, Snapshot: snapshot, Phase: findPhase(notes, head)}
 	}
 }
 
@@ -1153,82 +1121,6 @@ func (m Model) renderSelectedCmd() tea.Cmd {
 		result := renderer.Render(context.Background(), raw, width)
 		return deltaMsg{Content: result.Content, Styled: result.Styled, Warning: result.Warning}
 	}
-}
-
-func (m *Model) startAnalysis(detail bool) tea.Cmd {
-	if !m.haveSnap || m.runner == nil {
-		return nil
-	}
-	file, hunk, ok := m.tree.Selected()
-	if !ok {
-		return nil
-	}
-	key := resultKey(m.snapshot.ID, detail, file.ID, hunk)
-	ctx, cancel := context.WithCancel(context.Background())
-	if old := m.requests[key]; old != nil {
-		old()
-	}
-	m.requests[key] = cancel
-	m.requestSeq++
-	seq := m.requestSeq
-	result := m.results[key]
-	if result == nil {
-		result = &analysisResult{}
-		m.results[key] = result
-	}
-	result.Text, result.Diagnostic, result.Active, result.Error, result.Stale = "", "", true, nil, false
-	result.Started = time.Now()
-	ctxPrompt := prompt.Context{Repository: m.repo.Root, Mode: m.snapshot.Mode.String(), OverallDiff: m.snapshot.RawDiff, Selection: file.DisplayPath(), SelectedDiff: file.RawDiff(), ChangeContext: changeContext(m.snapshot, file.ID)}
-	if hunk != nil {
-		ctxPrompt.Selection += " " + hunk.Header
-		ctxPrompt.SelectedDiff = hunk.RawDiff()
-	}
-	var rendered string
-	var err error
-	if detail {
-		rendered, err = m.templates.RenderDetail(ctxPrompt)
-	} else {
-		rendered, err = m.templates.RenderOverall(ctxPrompt)
-	}
-	if err != nil {
-		result.Active, result.Error = false, err
-		return nil
-	}
-	m.lastAnalysisKey = key
-	m.lastAnalysisPath = file.DisplayPath()
-	m.lastAnalysisHunk = ""
-	if hunk != nil {
-		m.lastAnalysisHunk = hunk.Header
-	}
-	runner, send := m.runner, m.send
-	return func() tea.Msg {
-		var output strings.Builder
-		err := runner.Run(ctx, agent.Request{RepoRoot: m.repo.Root, Prompt: rendered}, func(event agent.Event) {
-			if event.Kind == agent.Output {
-				if output.Len() > 0 {
-					output.WriteByte('\n')
-				}
-				output.WriteString(event.Text)
-				if send != nil {
-					send(analysisOutputMsg{Key: key, Text: event.Text})
-				}
-			} else if send != nil {
-				send(analysisOutputMsg{Key: key, Text: event.Text, Diagnostic: true})
-			}
-		})
-		return analysisDoneMsg{Key: key, Seq: seq, Text: output.String(), Error: err}
-	}
-}
-
-func (m *Model) cancelActive() {
-	for key, cancel := range m.requests {
-		cancel()
-		if result := m.results[key]; result != nil {
-			result.Active = false
-			result.Error = context.Canceled
-		}
-	}
-	m.requests = make(map[string]context.CancelFunc)
 }
 
 func (m Model) startCommitCmd() tea.Cmd {
@@ -1339,7 +1231,7 @@ func (m Model) startPRForReviewedBranchCmd() tea.Cmd {
 		if branch == base {
 			return prPrepMsg{Err: fmt.Errorf("cannot open a pull request from the default branch %q", base)}
 		}
-		snapshot, err := loader.SnapshotBranch(ctx, branch)
+		snapshot, err := loader.SnapshotBranch(ctx, branch, "")
 		if err != nil {
 			return prPrepMsg{Err: err}
 		}
@@ -1393,26 +1285,6 @@ func splitSubjectBody(text string) (string, string) {
 
 func tickCmd() tea.Cmd {
 	return tea.Tick(2*time.Second, func(time.Time) tea.Msg { return refreshTickMsg{} })
-}
-
-func resultKey(snapshot string, detail bool, fileID string, hunk *diff.Hunk) string {
-	tab := "overall"
-	if detail {
-		tab = "detail"
-	}
-	target := fileID
-	if hunk != nil {
-		target += ":" + hunk.ID
-	}
-	return tab + ":" + snapshot + ":" + target
-}
-
-func resultKeySnapshot(key string) string {
-	parts := strings.SplitN(key, ":", 3)
-	if len(parts) < 2 {
-		return ""
-	}
-	return parts[1]
 }
 
 func checkUpdateCmd(auto bool) tea.Cmd {
@@ -1500,6 +1372,7 @@ func (m Model) settleSearchSelection() Model {
 		}
 	}
 	m.tree.selectNode(visible[0])
+	m.diffScroll, m.notesScroll = 0, 0
 	return m
 }
 
@@ -1535,93 +1408,4 @@ func (m Model) moveTreeSelection(delta int) Model {
 	}
 	m.tree.selectNode(visible[index])
 	return m
-}
-
-// changeContextBudget is how much of the wider diff the detail prompt will
-// carry verbatim. Below it the agent sees the real surrounding change, which
-// is what lets it explain why a file changed; above it the diff would dominate
-// the prompt and slow the response, so it degrades to a structural summary.
-const changeContextBudget = 50000
-
-// changeContext describes the rest of the change to the detail prompt: the
-// full diff when it fits the budget, otherwise a per-file outline built from
-// hunk headers (which carry git's enclosing function/section context).
-func changeContext(snapshot git.Snapshot, selectedID string) string {
-	if len(snapshot.Files) == 0 {
-		return "(this file is the whole change)"
-	}
-	if len(snapshot.RawDiff) <= changeContextBudget {
-		return snapshot.RawDiff
-	}
-	return changeOutline(snapshot.Files, selectedID)
-}
-
-func changeOutline(files []diff.File, selectedID string) string {
-	const maxFiles = 60
-	const maxHunksPerFile = 8
-	lines := make([]string, 0, len(files)*2)
-	lines = append(lines, "(the full diff is too large to include; this is an outline of it)")
-	for i, file := range files {
-		if i == maxFiles {
-			lines = append(lines, fmt.Sprintf("... and %d more files", len(files)-maxFiles))
-			break
-		}
-		added, removed := countChangedLines(file.Raw)
-		line := fmt.Sprintf("- %s %s (+%d/-%d)", file.Status, file.DisplayPath(), added, removed)
-		if file.ID == selectedID {
-			line += "  <- the file in view"
-		}
-		lines = append(lines, line)
-		for j, hunk := range file.Hunks {
-			if j == maxHunksPerFile {
-				lines = append(lines, fmt.Sprintf("    ... and %d more hunks", len(file.Hunks)-maxHunksPerFile))
-				break
-			}
-			lines = append(lines, "    "+strings.TrimSpace(hunk.Header))
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-func countChangedLines(raw string) (int, int) {
-	added, removed := 0, 0
-	for _, line := range strings.Split(raw, "\n") {
-		switch {
-		case strings.HasPrefix(line, "+++"), strings.HasPrefix(line, "---"):
-		case strings.HasPrefix(line, "+"):
-			added++
-		case strings.HasPrefix(line, "-"):
-			removed++
-		}
-	}
-	return added, removed
-}
-
-var spinnerFrames = []string{"\u280b", "\u2819", "\u2839", "\u2838", "\u283c", "\u2834", "\u2826", "\u2827", "\u2807", "\u280f"}
-
-func spinnerCmd() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinnerTickMsg{} })
-}
-
-// withSpinner starts the spinner animation alongside an analysis command, so
-// the pane shows progress while the agent is still thinking. Only one ticker
-// runs at a time no matter how many analyses are in flight.
-func (m *Model) withSpinner(cmd tea.Cmd) tea.Cmd {
-	if cmd == nil {
-		return nil
-	}
-	if m.spinnerActive {
-		return cmd
-	}
-	m.spinnerActive = true
-	return tea.Batch(cmd, spinnerCmd())
-}
-
-func (m Model) anyAnalysisActive() bool {
-	for _, result := range m.results {
-		if result != nil && result.Active {
-			return true
-		}
-	}
-	return false
 }

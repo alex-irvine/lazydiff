@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -249,6 +248,7 @@ type fakeLoader struct {
 	prSnapshots     map[int]git.Snapshot
 	index           int
 	prCalls         int
+	branchBases     []string // base passed to each SnapshotBranch call
 }
 
 func (f *fakeLoader) Snapshot(context.Context, git.Mode) (git.Snapshot, error) {
@@ -259,7 +259,8 @@ func (f *fakeLoader) Snapshot(context.Context, git.Mode) (git.Snapshot, error) {
 	return snapshot, nil
 }
 
-func (f *fakeLoader) SnapshotBranch(_ context.Context, branch string) (git.Snapshot, error) {
+func (f *fakeLoader) SnapshotBranch(_ context.Context, branch, base string) (git.Snapshot, error) {
+	f.branchBases = append(f.branchBases, base)
 	if f.branchSnapshots != nil {
 		if s, ok := f.branchSnapshots[branch]; ok {
 			return s, nil
@@ -410,15 +411,13 @@ func makeSnapshot(id string) git.Snapshot {
 func newTestModel(loader SnapshotLoader, runner agent.Runner) Model {
 	cfg := config.Default()
 	templates, err := prompt.Parse(prompt.Sources{
-		Overall:       cfg.Agent.Prompts.Overall,
-		Detail:        cfg.Agent.Prompts.Detail,
 		CommitMessage: cfg.Agent.Prompts.CommitMessage,
 		PRDescription: cfg.Agent.Prompts.PRDescription,
 	})
 	if err != nil {
 		panic(err)
 	}
-	return NewModel(git.Repository{Root: "/repo"}, cfg, loader, fakeRenderer{}, runner, templates, &fakeMutator{}, &fakeOpener{}, &fakePRReviewer{})
+	return NewModel(git.Repository{Root: "/repo"}, cfg, loader, fakeRenderer{}, runner, templates, &fakeMutator{}, &fakeOpener{}, &fakePRReviewer{}, nil)
 }
 
 func modelInPRDiff(t *testing.T, loader SnapshotLoader, reviewer PRReviewer) Model {
@@ -431,10 +430,9 @@ func modelInPRDiff(t *testing.T, loader SnapshotLoader, reviewer PRReviewer) Mod
 	return model
 }
 
-func TestModelRefreshAndAnalysisContext(t *testing.T) {
+func TestModelRefreshLoadsSnapshot(t *testing.T) {
 	loader := &fakeLoader{snapshots: []git.Snapshot{makeSnapshot("one")}}
-	runner := &fakeRunner{events: []agent.Event{{Kind: agent.Output, Text: "analysis line"}}}
-	model := newTestModel(loader, runner)
+	model := newTestModel(loader, &fakeRunner{})
 	_, cmd := model.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	if cmd == nil {
 		t.Fatal("resize did not produce refresh command")
@@ -443,94 +441,6 @@ func TestModelRefreshAndAnalysisContext(t *testing.T) {
 	model, _ = model.Update(msg)
 	if model.snapshot.ID != "one" {
 		t.Fatalf("snapshot = %+v", model.snapshot)
-	}
-	model.focus = FocusTree
-	model.tree.Toggle()
-	model.tree.Move(1)
-	model, cmd = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if cmd == nil {
-		t.Fatal("detail key did not create command")
-	}
-	runAnalysisCmd(cmd)
-	if len(runner.requests) != 1 || !strings.Contains(runner.requests[0].Prompt, "File in view: a.go") || !strings.Contains(runner.requests[0].Prompt, "@@ -1 +1 @@") {
-		t.Fatalf("requests = %+v", runner.requests)
-	}
-	if !strings.Contains(runner.requests[0].Prompt, "diff --git a/a.go b/a.go") {
-		t.Fatal("detail prompt is missing the wider-change context")
-	}
-}
-
-func TestModelMarksCompletedResultStaleAfterRefresh(t *testing.T) {
-	loader := &fakeLoader{snapshots: []git.Snapshot{makeSnapshot("one"), makeSnapshot("two")}, index: 1}
-	runner := &fakeRunner{}
-	model := newTestModel(loader, runner)
-	model.termW, model.termH = 120, 40
-	model.snapshot = makeSnapshot("one")
-	model.haveSnap = true
-	model.tree = NewTree(model.snapshot.Files)
-	model, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if cmd == nil {
-		t.Fatal("explain key did not create command")
-	}
-	runAnalysisCmd(cmd)
-	if len(runner.requests) != 1 || !strings.Contains(runner.requests[0].Prompt, "File in view:") {
-		t.Fatalf("explainer requests = %+v", runner.requests)
-	}
-	model, cmd = model.Update(refreshMsg{})
-	if cmd == nil {
-		t.Fatal("refresh message did not schedule refresh")
-	}
-	model, _ = model.Update(cmd())
-	for _, result := range model.results {
-		if !result.Stale {
-			t.Fatal("result was not marked stale")
-		}
-	}
-}
-
-func TestExplainerRemainsVisibleAfterDiffChangesOnRefresh(t *testing.T) {
-	model := newTestModel(&fakeLoader{}, &fakeRunner{})
-	first := makeSnapshot("before")
-	model.applySnapshot(first)
-	cmd := model.startAnalysis(true)
-	if cmd == nil {
-		t.Fatal("analysis command missing")
-	}
-	key := activeResultKey(model)
-	model.results[key].Text = "Why this changed"
-	model.results[key].Active = false
-	updated := makeSnapshot("after")
-	updated.Files[0].ID = "new-status:a.go"
-	model.applySnapshot(updated)
-	if activeResultKey(model) != key {
-		t.Fatal("refreshed selection lost its previous explanation")
-	}
-	lines := strings.Join(model.analysisLines(), "\n")
-	if !strings.Contains(lines, "Why this changed") || !strings.Contains(lines, "STALE") {
-		t.Fatalf("refreshed explanation = %q", lines)
-	}
-	model.tree.Move(1)
-	if activeResultKey(model) == key {
-		t.Fatal("previous file's explanation shown for a different selection")
-	}
-}
-
-func TestModelCancellation(t *testing.T) {
-	loader := &fakeLoader{snapshots: []git.Snapshot{makeSnapshot("one")}}
-	runner := &blockingRunner{}
-	model := newTestModel(loader, runner)
-	model.snapshot = makeSnapshot("one")
-	model.haveSnap = true
-	model.tree = NewTree(model.snapshot.Files)
-	model.termW, model.termH = 120, 40
-	model, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if cmd == nil {
-		t.Fatal("analysis command missing")
-	}
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-	runAnalysisCmd(cmd)
-	if runner.cancelled == false {
-		t.Fatal("runner was not cancelled")
 	}
 }
 
@@ -833,7 +743,7 @@ func TestHelpTextReflectsNewKeybindings(t *testing.T) {
 		"Stage checked items and commit",
 		"Open selected file in editor",
 		"Push and open pull request",
-		"Cancel running analysis",
+		"Diff a phase branch against its ticket branch or the default branch",
 	} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("help text missing %q:\n%s", want, help)
@@ -875,21 +785,6 @@ func TestCtrlACheckAllInWorkingTreeMode(t *testing.T) {
 		if model.tree.CheckState(root) != Checked {
 			t.Fatalf("ctrl+a did not check root %q", root.Label)
 		}
-	}
-}
-
-func TestXCancelsActiveAnalysis(t *testing.T) {
-	runner := &blockingRunner{}
-	model := newTestModel(&fakeLoader{snapshots: []git.Snapshot{makeSnapshot("one")}}, runner)
-	model.snapshot = makeSnapshot("one")
-	model.haveSnap = true
-	model.tree = NewTree(model.snapshot.Files)
-	model.termW, model.termH = 120, 40
-	model, cmd := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
-	runAnalysisCmd(cmd)
-	if runner.cancelled == false {
-		t.Fatal("x did not cancel the running analysis")
 	}
 }
 
@@ -1244,14 +1139,14 @@ func TestEnterOnPRSelectorLoadsPRDiff(t *testing.T) {
 	}
 }
 
-func TestBracketKeysLeaveExplainerUnchanged(t *testing.T) {
+func TestBracketKeysLeaveNotesPaneUnchanged(t *testing.T) {
 	model := newTestModel(&fakeLoader{snapshots: []git.Snapshot{makeSnapshot("one")}}, &fakeRunner{})
-	model.focus = FocusAnalysis
-	before := model.renderAnalysis(Rect{W: 80, H: 20})
+	model.focus = FocusNotes
+	before := model.renderPhaseNotes(Rect{W: 80, H: 20})
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
 	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
-	if after := model.renderAnalysis(Rect{W: 80, H: 20}); after != before || !strings.Contains(after, "Explainer") {
-		t.Fatalf("explainer changed: %q", after)
+	if after := model.renderPhaseNotes(Rect{W: 80, H: 20}); after != before || !strings.Contains(after, "Phase notes") {
+		t.Fatalf("notes pane changed: %q", after)
 	}
 }
 
@@ -1285,14 +1180,6 @@ func TestBranchSelectorEnterLoadsBranchDiff(t *testing.T) {
 	if snapMsg.Snapshot.ID != "branch" {
 		t.Fatalf("snapshot ID = %q, want 'branch'", snapMsg.Snapshot.ID)
 	}
-}
-
-type blockingRunner struct{ cancelled bool }
-
-func (b *blockingRunner) Run(ctx context.Context, _ agent.Request, _ func(agent.Event)) error {
-	<-ctx.Done()
-	b.cancelled = true
-	return ctx.Err()
 }
 
 var _ = time.Second
@@ -1491,38 +1378,4 @@ func TestEscKeyFromWorktreeDiffGoesToSelector(t *testing.T) {
 	if model.treeMode != TreeModeWorktree {
 		t.Fatalf("treeMode = %d, want Worktree", model.treeMode)
 	}
-}
-
-// runAnalysisCmd executes an analysis command, flattening the tea.Batch that
-// pairs the agent request with the spinner ticker, and returns the agent's
-// message (spinner ticks are discarded).
-func runAnalysisCmd(cmd tea.Cmd) tea.Msg {
-	msg := cmd()
-	batch, ok := msg.(tea.BatchMsg)
-	if !ok {
-		return msg
-	}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	var result tea.Msg
-	for _, child := range batch {
-		if child == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(child tea.Cmd) {
-			defer wg.Done()
-			childMsg := child()
-			if _, isTick := childMsg.(spinnerTickMsg); isTick {
-				return
-			}
-			mu.Lock()
-			if result == nil {
-				result = childMsg
-			}
-			mu.Unlock()
-		}(child)
-	}
-	wg.Wait()
-	return result
 }

@@ -465,3 +465,48 @@ func (t *TreeModel) collectStageActions(node *TreeNode, plan *[]StageAction) {
 		t.collectStageActions(child, plan)
 	}
 }
+
+// Files returns every file in the tree in the order the tree lists them,
+// including files inside collapsed folders.
+func (t *TreeModel) Files() []*diff.File {
+	var files []*diff.File
+	var walk func([]*TreeNode)
+	walk = func(nodes []*TreeNode) {
+		for _, n := range nodes {
+			if n.File != nil {
+				if n.Hunk == nil {
+					files = append(files, n.File)
+				}
+				continue
+			}
+			walk(n.Children)
+		}
+	}
+	walk(t.roots)
+	return files
+}
+
+// SelectedFileID is the file the cursor is on, or the first file inside the
+// folder the cursor is on. onFile is false for a folder.
+func (t *TreeModel) SelectedFileID() (id string, onFile bool) {
+	if len(t.flatNodes) == 0 || t.cursor >= len(t.flatNodes) {
+		return "", false
+	}
+	node := t.flatNodes[t.cursor]
+	if node.File != nil {
+		return node.File.ID, true
+	}
+	var first func(*TreeNode) string
+	first = func(n *TreeNode) string {
+		for _, child := range n.Children {
+			if child.File != nil {
+				return child.File.ID
+			}
+			if id := first(child); id != "" {
+				return id
+			}
+		}
+		return ""
+	}
+	return first(node), false
+}

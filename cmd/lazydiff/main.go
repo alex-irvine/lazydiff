@@ -14,6 +14,7 @@ import (
 	"github.com/alex-irvine/lazydiff/delta"
 	"github.com/alex-irvine/lazydiff/diff"
 	"github.com/alex-irvine/lazydiff/git"
+	"github.com/alex-irvine/lazydiff/phase"
 	"github.com/alex-irvine/lazydiff/pr"
 	"github.com/alex-irvine/lazydiff/prompt"
 	"github.com/alex-irvine/lazydiff/ui"
@@ -60,8 +61,6 @@ func runApp(ctx context.Context, configPath string, _ io.Reader, _, _ io.Writer)
 		return err
 	}
 	templates, err := prompt.Parse(prompt.Sources{
-		Overall:       cfg.Agent.Prompts.Overall,
-		Detail:        cfg.Agent.Prompts.Detail,
 		CommitMessage: cfg.Agent.Prompts.CommitMessage,
 		PRDescription: cfg.Agent.Prompts.PRDescription,
 	})
@@ -90,9 +89,8 @@ func runApp(ctx context.Context, configPath string, _ io.Reader, _, _ io.Writer)
 	default:
 		return fmt.Errorf("unsupported agent provider %q", cfg.Agent.Provider)
 	}
-	model := ui.NewTeaModel(ui.NewModel(repo, cfg, loader, delta.Renderer{Command: "delta"}, runner, templates, repo, pr.NewOpener(), ghReviewer))
+	model := ui.NewTeaModel(ui.NewModel(repo, cfg, loader, delta.Renderer{Command: "delta"}, runner, templates, repo, pr.NewOpener(), ghReviewer, phase.NewFinder(phase.DefaultDir())))
 	program := tea.NewProgram(model, tea.WithAltScreen())
-	model.SetSend(program.Send)
 	_, err = program.Run()
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil
@@ -109,8 +107,8 @@ func (l repositoryLoader) Snapshot(ctx context.Context, mode git.Mode) (git.Snap
 	return l.repo.Snapshot(ctx, mode)
 }
 
-func (l repositoryLoader) SnapshotBranch(ctx context.Context, branch string) (git.Snapshot, error) {
-	return l.repo.SnapshotBranch(ctx, branch)
+func (l repositoryLoader) SnapshotBranch(ctx context.Context, branch, base string) (git.Snapshot, error) {
+	return l.repo.SnapshotBranch(ctx, branch, base)
 }
 
 func (l repositoryLoader) SnapshotPR(ctx context.Context, number int) (git.Snapshot, error) {
@@ -132,7 +130,7 @@ func (l repositoryLoader) SnapshotPR(ctx context.Context, number int) (git.Snaps
 	base := p.BaseRefName + "..." + p.HeadRefName
 	// Content-hashed, matching git.Repository.Snapshot/SnapshotBranch — a
 	// PR's CreatedAt never changes as new commits land, so hashing on that
-	// (as before) would never mark cached AI analysis stale after an update.
+	// would never notice a PR's diff changing.
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%d\x00%s\x00%s", git.Branch, base, raw)))
 	return git.Snapshot{
 		ID:      fmt.Sprintf("%x", hash[:]),

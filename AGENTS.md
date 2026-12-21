@@ -1,6 +1,6 @@
 # lazydiff
 
-Terminal Git diff reviewer (Go 1.24 + Bubble Tea) that shells out to an AI CLI (default provider: `opencode`, see drift note below) to explain diffs, can stage/commit/push and open a GitHub PR, and can browse/review open GitHub pull requests (approve/request-changes/merge/close+delete-branch) via the `gh` CLI. The AI agent is always read-only; **all git and `gh` mutations happen in Go code**, never in the agent process.
+Terminal Git diff reviewer (Go 1.24 + Bubble Tea) that shows super-mezzanine phase walkthrough notes beside each changed file, shells out to an AI CLI (default provider: `opencode`, see drift note below) to draft commit messages and PR descriptions, can stage/commit/push and open a GitHub PR, and can browse/review open GitHub pull requests (approve/request-changes/merge/close+delete-branch) via the `gh` CLI. The AI agent is always read-only; **all git and `gh` mutations happen in Go code**, never in the agent process.
 
 ## Build, test, verify
 
@@ -22,26 +22,31 @@ git diff --check
 
 ## Architecture
 
-Dependency direction (leaf → root): `diff` → `git` → `pr` → `ui`; `agent`, `config`, `delta`, `prompt`, `version` are independent leaves also consumed by `ui`; `cmd/lazydiff` wires everything and is the only `main` package. `pr` depends on `git` (reuses `git.CommandRunner`/`git.ExecRunner` to shell out to `gh`) — one-way, no cycle.
+Dependency direction (leaf → root): `diff` → `git` → `pr` → `ui`; `agent`, `config`, `delta`, `phase`, `prompt`, `version` are independent leaves also consumed by `ui`; `cmd/lazydiff` wires everything and is the only `main` package. `pr` depends on `git` (reuses `git.CommandRunner`/`git.ExecRunner` to shell out to `gh`) — one-way, no cycle.
 
 | Package | Responsibility |
 |---|---|
 | `diff` | Pure unified-diff parser/model (`File`, `Hunk`) plus `BuildPatch` (slices a sub-patch from selected hunks for partial staging, git-add-p style). No git CLI calls. |
-| `git` | The **only** package that shells out to `git`. `Repository` (via `git.Open`) exposes reads (`Snapshot`, `SnapshotBranch`, `CurrentBranch`, `DefaultBranch`, `RemoteURL`) and mutations (`StageFile`, `StagePatch`, `Commit`, `Push`), all routed through the `CommandRunner` interface (`ExecRunner` is the real, exported impl; the interface is the seam faked in tests). `Snapshot`/`SnapshotBranch` IDs are `sha256(mode, base, rawDiff)` hex — content-derived so cached AI analysis reliably gets marked stale when the diff changes; any new snapshot-producing code (e.g. `cmd/lazydiff`'s `SnapshotPR`) must follow the same scheme, not derive an ID from metadata like a timestamp. |
+| `git` | The **only** package that shells out to `git`. `Repository` (via `git.Open`) exposes reads (`Snapshot`, `SnapshotBranch(branch, base)`, `WorktreeSnapshot(path, base)`, `WorktreeBranch`, `CurrentBranch`, `DefaultBranch`, `RemoteURL`; an empty `base` means the default branch, a named one falls back to `origin/<base>` when missing locally) and mutations (`StageFile`, `StagePatch`, `Commit`, `Push`), all routed through the `CommandRunner` interface (`ExecRunner` is the real, exported impl; the interface is the seam faked in tests). `Snapshot`/`SnapshotBranch` IDs are `sha256(mode, base, rawDiff)` hex — content-derived so the UI can tell when a refresh really changed the diff; any new snapshot-producing code (e.g. `cmd/lazydiff`'s `SnapshotPR`) must follow the same scheme, not derive an ID from metadata like a timestamp. |
 | `agent` | Runs the external AI CLI via the `Runner` interface. `Generic` pipes the prompt over stdin, streams stdout/stderr line-by-line as `Event`s. `Copilot` wraps `Generic`, writing the prompt to a temp file and adding read-only/no-external-tool CLI flags. `OpenCode` wraps `Generic`, adding `--pure` (when external tools disallowed) and `--auto` (non-interactive) flags. |
 | `config` | Loads/validates `$XDG_CONFIG_HOME/lazydiff/config.toml` (TOML), overlaid onto `Default()`. |
-| `prompt` | Compiles the 4 prompt templates (overall/detail/commit_message/pr_description) from `config` into `text/template`s, renders against a `Context`. |
+| `prompt` | Compiles the 2 prompt templates (commit_message/pr_description) from `config` into `text/template`s, renders against a `Context`. Configs that still set the removed `overall`/`detail` prompts load fine: go-toml ignores unknown keys. |
+| `phase` | Reads super-mezzanine phase walkthroughs from `~/.cache/tmp/*-phase-*-walkthrough.json` (written by `phase-walkthrough` in `~/Proj/super-mezzanine`, which enforces the `<worktree>-phase-<N>-walkthrough.json` name). `Finder.Find(branch)` returns the newest one whose `head` is that branch; it re-parses a file only when its size or mtime changes, since it runs on every 2 s refresh. |
 | `delta` | Shells out to `delta` for ANSI-colored diff display; falls back to raw diff text on any failure (missing binary, non-zero exit). Display-only — raw diff is always what's parsed and sent to the agent. |
 | `pr` | Two independent responsibilities. (1) Ticket-ID extraction + GitHub-only compare-URL construction + opening it in the browser — "PR creation" is push + a pre-filled `github.com/.../compare/...` URL (lazygit-style); non-`github.com` remotes error out by design. Default ticket pattern extracts a bare 6-10 char lowercase-alphanumeric ID from the branch name (ClickUp-style) and prefixes it `CU-` only in generated titles/trailers. (2) `GitHub` (`pr/gh.go`) — a `gh` CLI wrapper for PR *review*: `ListPRs`/`PR`/`PRDiff`/`Approve`/`RequestChanges`/`Merge`/`Close`/`DeleteBranch`, all via `git.CommandRunner` (not `git.Repository`) and all gated by `requireGitHub()` (github.com-only, checked per call). |
 | `version` | `Current` var (default `"dev"`, overridden via `-ldflags` on tagged builds) plus self-update (`CheckForUpdate`/`PerformUpdate`) — shells out to `gh` independently of `pr.GitHub` (distinct code path, same CLI). |
-| `ui` | The Bubble Tea app: `Model` (state), `TreeModel` (file/hunk tree + staging checkboxes), `BranchSelector`/`PRSelector` (list + cursor, mirror each other), `ActionDialog` (shared commit/PR-description/request-changes modal, editable textarea) and `ConfirmDialog` (title+hint modal, no editable text, for approve/merge/close+delete), layout/rendering. |
-| `cmd/lazydiff` | `main` — loads config, opens the repo, picks the agent adapter from `cfg.Agent.Provider`, constructs `pr.GitHub` from the `origin` remote URL, wires everything into `ui.Model` (including `repositoryLoader.SnapshotPR`, which builds a PR's `git.Snapshot` from `gh pr view`+`gh pr diff`), runs the Bubble Tea program. |
+| `ui` | The Bubble Tea app: `Model` (state), `TreeModel` (file/hunk tree + staging checkboxes), `BranchSelector`/`PRSelector` (list + cursor, mirror each other), `ActionDialog` (shared commit/PR-description/request-changes modal, editable textarea) and `ConfirmDialog` (title+hint modal, no editable text, for approve/merge/close+delete), the phase notes pane (`ui/notes.go`), layout/rendering. |
+| `cmd/lazydiff` | `main` — loads config, opens the repo, picks the agent adapter from `cfg.Agent.Provider`, constructs `pr.GitHub` from the `origin` remote URL and a `phase.Finder` on `~/.cache/tmp`, wires everything into `ui.Model` (including `repositoryLoader.SnapshotPR`, which builds a PR's `git.Snapshot` from `gh pr view`+`gh pr diff`), runs the Bubble Tea program. |
 
 ### UI async pattern
 
-Every git/agent operation is a `tea.Cmd` (closure over value-copied deps, never `*Model`) returning a typed `*Msg` handled in `Model.Update` (`ui/model.go`). Streamed agent output is pushed back into the loop via a captured `send func(tea.Msg)` (wired post-construction: `TeaModel.SetSend` ← `cmd/lazydiff/main.go:89`), not through the `tea.Cmd` return value.
+Every git/agent operation is a `tea.Cmd` (closure over value-copied deps, never `*Model`) returning a typed `*Msg` handled in `Model.Update` (`ui/model.go`).
 
 `SnapshotLoader` (reads) and `Mutator` (stage/commit/push/branch/remote) are the interfaces `ui.Model` depends on instead of `git.Repository` directly — `Repository` satisfies both implicitly (structural typing, no `var _ Mutator = ...`). This is the seam that lets `ui` tests run with zero real git process.
+
+### Phase notes pane (pane 3)
+
+Replaced the old per-file AI explainer (removed with its `a`/`x` keys and `overall`/`detail` prompts). `refreshCmd` looks up the walkthrough for the branch on screen inside the refresh closure — `TreeModeBranchDiff` (selected branch), `TreeModeWorktreeDiff` (`git.WorktreeBranch`, asked each refresh because a worktree moves on to the next phase's branch), `TreeModePRDiff` (`HeadRefName`) — and returns it on `snapshotMsg.Phase`/`prDiffLoadedMsg.Phase`; `Model.phase` is replaced by every such message, so other modes clear it. When a walkthrough exists, the branch is diffed against its `Base` (the ticket branch) unless `againstMain` is set; `b` flips `againstMain` (branch/worktree views only). The pane lists `TreeModel.Files()` (tree order, collapsed folders included); `notesStart` keeps the header in view while the selected file's entry fits on the first screen and otherwise pins that entry to the top. `notesScroll` is an offset from that automatic position for `j`/`k`/`g`/`G` in the focused pane, reset to 0 whenever the tree cursor moves.
 
 ### Commit/PR mutation flow (confirm-before-mutate)
 
@@ -65,7 +70,7 @@ Every git/agent operation is a `tea.Cmd` (closure over value-copied deps, never 
 ## Documentation drift (trust code over README here)
 
 - README's example config shows `provider = "copilot"` as the default; the actual compiled-in default (`config.Default()`, `config/config.go:80-97`) is `provider = "opencode"`, `command = "opencode"`, `args = ["run"]`.
-- README's "Controls" table is stale versus `ui/render.go`'s `helpText()`/`statusLine()` and the real `updateKey` switch in `ui/model.go`: `space` toggles a staging checkbox (expand/collapse is `h`/`l`), `c` starts the commit flow (cancel is `x`), and `ctrl+a` (check-all) / `o` (PR) are missing from the README table entirely.
+- README's "Controls" table is stale versus `ui/render.go`'s `helpText()`/`statusLine()` and the real `updateKey` switch in `ui/model.go`: `space` toggles a staging checkbox (expand/collapse is `h`/`l`), `c` starts the commit flow, and `ctrl+a` (check-all) / `o` (PR) are missing from the README table entirely.
 
 ## Design docs
 

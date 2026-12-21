@@ -1,6 +1,6 @@
 # lazydiff
 
-`lazydiff` is a terminal Git diff reviewer that uses an AI agent to explain an individual file or hunk in context of the wider change.
+`lazydiff` is a terminal Git diff reviewer. When you review a super-mezzanine phase branch, it shows the phase walkthrough's note for each changed file next to the diff. It uses an AI agent to draft commit messages and pull request descriptions.
 
 ## Features
 
@@ -8,10 +8,10 @@
 - Changed-file tree with expandable hunks.
 - Delta-rendered diff output with raw-diff fallback.
 - Working-tree, staged, and branch-vs-default diff modes.
-- Separate overall and selected-detail analysis requests.
+- Phase notes pane: each changed file's note from the phase walkthrough, kept on the file under the tree cursor.
+- Phase branches diffed against their ticket branch, with a key to switch to the default branch.
 - Default GitHub Copilot CLI adapter with read-only repository inspection.
 - Generic agent command support through stdin.
-- Session-only results with stale marking after Git changes.
 - Responsive 28/72 tree-to-review composition for narrow terminals.
 
 ## Requirements
@@ -50,38 +50,9 @@ command = "copilot"
 args = []
 read_only = true
 allow_external_tools = false
-
-[agent.prompts]
-overall = """
-Explain why this Git change exists and how its main pieces work together. Lead with the concrete motivation supported by the diff; label uncertain intent. Do not produce a code review, security assessment, risk list, testing gaps, or recommendations. Keep the answer under 250 words.
-
-Repository: {{repository}}
-Diff mode: {{mode}}
-
-Overall diff:
-{{overall_diff}}
-"""
-
-detail = """
-Explain why the file in view needed to change and how it contributes to the wider change. Lead with the concrete motivation supported by the diff; label uncertain intent. Do not produce a code review, security assessment, risk list, testing gaps, or recommendations. Keep the answer under 250 words.
-
-Repository: {{repository}}
-Diff mode: {{mode}}
-File in view: {{selection}}
-
-Wider change, as background:
-{{change_context}}
-
-Diff for {{selection}}:
-{{selected_diff}}
-"""
 ```
 
-Omit `[agent.prompts]` to use the built-in explanation prompts. Custom templates replace those defaults and do not receive future prompt updates automatically.
-
-Prompt templates support `{{repository}}`, `{{mode}}`, `{{overall_diff}}`, `{{change_context}}`, `{{selection}}`, and `{{selected_diff}}`. Overall templates require `{{overall_diff}}`; detail templates require `{{selection}}` and `{{selected_diff}}`.
-
-`{{change_context}}` is the wider change as background for the detail prompt. It expands to the full diff when that diff is under 50 KB, and degrades to an outline (one line per file with status, path, added/removed counts and each hunk header, with the file in view marked) when it is larger. The default detail prompt uses it in place of `{{overall_diff}}` so the agent keeps the surrounding context it needs to explain *why* a file changed, without an unbounded prompt on a large branch.
+`[agent.prompts]` can replace the built-in `commit_message` and `pr_description` prompts. Custom templates replace those defaults and do not receive future prompt updates automatically. Templates support `{{repository}}`, `{{mode}}`, `{{staged_diff}}`, `{{branch_diff}}`, `{{ticket}}`, `{{branch}}` and `{{base_branch}}`; the commit message prompt must include `{{staged_diff}}` and the pull request prompt `{{branch_diff}}`. Older configs that still set `overall` or `detail` load as before; those prompts are ignored.
 
 Generic commands receive the rendered prompt through stdin:
 
@@ -100,10 +71,9 @@ Commands execute directly without shell parsing. Copilot requests use a restrict
 Tab / Shift+Tab  move focus
 Up / Down        navigate focused pane
 Space            expand/collapse file
-a                explain why the selected change exists
-1 / 2 / 3        focus files / diff / analysis pane
+1 / 2 / 3        focus files / diff / phase notes pane
 [ / ]            cycle left pane when focused
-x                cancel active analysis
+b                diff a phase branch against its ticket branch or the default branch
 m                cycle diff mode
 r                refresh Git snapshot
 g / G            top / bottom
@@ -111,7 +81,11 @@ g / G            top / bottom
 q                quit
 ```
 
-Selecting a file analyzes its complete file diff. Selecting a hunk analyzes only that hunk while always sending the complete raw overall diff as context. Analysis results are kept in memory for the current process. Git changes mark existing results stale.
+## Phase Notes
+
+When a super-mezzanine phase closes, its walkthrough is saved as `~/.cache/tmp/<worktree>-phase-<N>-walkthrough.json`: the phase title and summary, the phase branch (`head`), the ticket branch it merges into (`base`), and one note per changed file. When you open a branch in the branch, worktree or PR view, lazydiff looks for the walkthrough whose `head` is that branch and shows its notes in pane 3: every changed file in tree order, with the file under the tree cursor highlighted and scrolled into view. Files without a note say so.
+
+A branch with a walkthrough is diffed against its ticket branch, so the file list matches the notes. `b` switches the branch and worktree views to the default branch and back; a PR keeps the base GitHub gives it. Walkthroughs are read again on each refresh, so a rewritten walkthrough shows up without restarting.
 
 ## Delta Presentation
 

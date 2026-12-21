@@ -28,8 +28,8 @@ func TestLoadMissingFileReturnsDefaults(t *testing.T) {
 	if cfg.Agent.AllowExternalTools {
 		t.Fatal("external tools enabled by default")
 	}
-	if !strings.Contains(cfg.Agent.Prompts.Overall, "{{overall_diff}}") {
-		t.Fatal("default overall prompt missing diff placeholder")
+	if !strings.Contains(cfg.Agent.Prompts.CommitMessage, "{{staged_diff}}") {
+		t.Fatal("default commit message prompt missing staged diff placeholder")
 	}
 }
 
@@ -41,8 +41,7 @@ args = ["--plain"]
 read_only = false
 
 [agent.prompts]
-overall = "Repo {{repository}}\n{{overall_diff}}"
-detail = "Target {{selection}}\n{{overall_diff}}\n{{selected_diff}}"
+commit_message = "Repo {{repository}}\n{{staged_diff}}"
 `)
 	cfg, err := Load(path)
 	if err != nil {
@@ -53,6 +52,21 @@ detail = "Target {{selection}}\n{{overall_diff}}\n{{selected_diff}}"
 	}
 	if cfg.Agent.ReadOnly {
 		t.Fatal("explicit read_only=false was not preserved")
+	}
+	if cfg.Agent.Prompts.CommitMessage != "Repo {{repository}}\n{{staged_diff}}" {
+		t.Fatalf("commit message prompt = %q", cfg.Agent.Prompts.CommitMessage)
+	}
+}
+
+// A config written for the removed AI explainer still loads: its overall and
+// detail prompts are ignored.
+func TestLoadIgnoresRemovedExplainerPrompts(t *testing.T) {
+	path := writeConfig(t, `[agent.prompts]
+overall = "Overall {{overall_diff}}"
+detail = "Detail {{selection}} {{selected_diff}}"
+`)
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -80,8 +94,7 @@ command = ""
 
 func TestLoadRejectsUnknownPlaceholder(t *testing.T) {
 	path := writeConfig(t, `[agent.prompts]
-overall = "{{unknown}}"
-detail = "{{overall_diff}} {{selection}} {{selected_diff}}"
+commit_message = "{{unknown}} {{staged_diff}}"
 `)
 	_, err := Load(path)
 	if err == nil || !strings.Contains(err.Error(), "placeholder") {
@@ -178,25 +191,5 @@ func TestLoadDefaultModelIsEmpty(t *testing.T) {
 	}
 	if cfg.Agent.Model != "" {
 		t.Fatalf("default model = %q, want empty", cfg.Agent.Model)
-	}
-}
-
-func TestDetailPromptDoesNotRequireOverallDiff(t *testing.T) {
-	cfg := Default()
-	cfg.Agent.Prompts.Detail = "Explain {{selection}}\n{{change_context}}\n{{selected_diff}}"
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestDefaultDetailPromptFocusesOnTheFileInView(t *testing.T) {
-	detail := Default().Agent.Prompts.Detail
-	if strings.Contains(detail, "{{overall_diff}}") {
-		t.Fatal("default detail prompt still sends the whole diff")
-	}
-	for _, want := range []string{"{{selection}}", "{{change_context}}", "{{selected_diff}}", "Explain why", "how it contributes to the wider change", "not a code review", "Do not review the other files or add security assessments"} {
-		if !strings.Contains(detail, want) {
-			t.Fatalf("default detail prompt missing %q", want)
-		}
 	}
 }

@@ -1,26 +1,16 @@
 package ui
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/alex-irvine/lazydiff/delta"
 	"github.com/alex-irvine/lazydiff/diff"
 	"github.com/alex-irvine/lazydiff/pr"
 	"github.com/alex-irvine/lazydiff/version"
-	"github.com/charmbracelet/glamour"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-)
-
-var (
-	glamourRenderer *glamour.TermRenderer
-	glamourOnce     sync.Once
-	glamourWidth    int
 )
 
 func (m Model) View() string {
@@ -47,7 +37,7 @@ func (m Model) View() string {
 	l := m.layout
 	files := m.renderTree(l.Files)
 	code := m.renderDiff(l.Code)
-	agent := m.renderAnalysis(l.Agent)
+	agent := m.renderPhaseNotes(l.Agent)
 	left := lipgloss.JoinVertical(lipgloss.Left, files, agent)
 	var body string
 	if m.termW < 80 {
@@ -400,46 +390,6 @@ func (m Model) renderDiff(r Rect) string {
 	return box(r, strings.Join(padLines(displayLines, r.H-2), "\n"), m.focus == FocusDiff)
 }
 
-func (m Model) renderAnalysis(r Rect) string {
-	green := lipgloss.Color("42")
-	active := lipgloss.NewStyle().Foreground(green).Bold(true).Render
-	title := active("[3] Explainer")
-	displayLines := []string{delta.Truncate(title, max(1, r.W-2))}
-	content := wrapContent(m.analysisLines(), max(1, r.W-4))
-	start := min(m.analysisScroll, len(content))
-	visible := max(0, r.H-3)
-	for i := start; i < len(content) && i < start+visible; i++ {
-		displayLines = append(displayLines, content[i])
-	}
-	return box(r, strings.Join(padLines(displayLines, r.H-2), "\n"), m.focus == FocusAnalysis)
-}
-
-func renderMarkdown(text string, width int) string {
-	if text == "" || width < 10 {
-		return text
-	}
-	text = strings.ReplaceAll(text, "\r", "")
-	if glamourWidth != width {
-		glamourOnce = sync.Once{}
-	}
-	var onceErr error
-	glamourOnce.Do(func() {
-		glamourRenderer, onceErr = glamour.NewTermRenderer(
-			glamour.WithStandardStyle("dark"),
-			glamour.WithWordWrap(width),
-		)
-		glamourWidth = width
-	})
-	if onceErr != nil {
-		return text
-	}
-	out, err := glamourRenderer.Render(text)
-	if err != nil {
-		return text
-	}
-	return out
-}
-
 func wrapContent(lines []string, maxW int) []string {
 	if maxW < 1 {
 		maxW = 1
@@ -456,63 +406,6 @@ func wrapContent(lines []string, maxW int) []string {
 		}
 	}
 	return wrapped
-}
-
-func (m Model) analysisLines() []string {
-	key := activeResultKey(m)
-	result := m.results[key]
-	if result == nil {
-		hint := "Press a to explain why the selected file changed."
-		return []string{lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render(hint)}
-	}
-	lines := make([]string, 0, 4)
-	if result.Active {
-		lines = append(lines, m.progressLine(result))
-		if result.Text == "" {
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("waiting for the agent · x to cancel"))
-		}
-	}
-	if result.Diagnostic != "" && (result.Active || result.Error != nil) {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("179")).Render("Agent: "+result.Diagnostic))
-	}
-	if result.Stale {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("179")).Render("STALE · refresh and re-analyze for current diff"))
-	}
-	if result.Error != nil && result.Error != context.Canceled {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Render("ERROR: "+result.Error.Error()))
-	}
-	text := result.Text
-	if text != "" && !result.Stale {
-		paneW := m.termW - 4
-		if m.termW >= 80 {
-			paneW = m.layout.Agent.W - 4
-		}
-		text = renderMarkdown(text, max(paneW, 10))
-	}
-	lines = append(lines, strings.Split(text, "\n")...)
-	return lines
-}
-
-func activeResultKey(m Model) string {
-	if !m.haveSnap {
-		return ""
-	}
-	file, hunk, ok := m.tree.Selected()
-	if !ok {
-		return ""
-	}
-	key := resultKey(m.snapshot.ID, true, file.ID, hunk)
-	if m.results[key] != nil {
-		return key
-	}
-	hunkHeader := ""
-	if hunk != nil {
-		hunkHeader = hunk.Header
-	}
-	if m.lastAnalysisPath == file.DisplayPath() && m.lastAnalysisHunk == hunkHeader {
-		return m.lastAnalysisKey
-	}
-	return key
 }
 
 func (m Model) statusLine() string {
@@ -550,7 +443,7 @@ func (m Model) helpText() string {
 
 	lines := []string{
 		section("Navigation"),
-		key("1 / 2 / 3", "Focus files / diff / analysis pane"),
+		key("1 / 2 / 3", "Focus files / diff / phase notes pane"),
 		key("tab", "Cycle focus forward"),
 		key("j / k", "Navigate tree / scroll diff"),
 		key("h / l", "Collapse / expand tree node"),
@@ -572,9 +465,9 @@ func (m Model) helpText() string {
 		key("o", "Open selected PR in browser"),
 		key("r", "Refresh PR list / PR diff"),
 		"",
-		section("Analysis"),
-		key("a", "Explain why the selected change exists"),
-		key("x", "Cancel running analysis"),
+		section("Phase notes"),
+		key("b", "Diff a phase branch against its ticket branch or the default branch"),
+		key("3 then j / k", "Scroll the notes; moving the file cursor realigns them"),
 		"",
 		section("General"),
 		key("r", "Refresh snapshot"),
@@ -638,22 +531,4 @@ func fileStatusGlyph(status diff.FileStatus) (string, lipgloss.Color) {
 	default:
 		return "M", lipgloss.Color("214")
 	}
-}
-
-// progressLine is the animated feedback shown while an agent request is still
-// running: a spinner, what is being explained, and how long it has taken.
-func (m Model) progressLine(result *analysisResult) string {
-	frame := spinnerFrames[m.spinnerFrame%len(spinnerFrames)]
-	label := "Explaining the selected change"
-	if file, hunk, ok := m.tree.Selected(); ok {
-		label = "Explaining " + file.DisplayPath()
-		if hunk != nil {
-			label += " " + hunk.Header
-		}
-	}
-	elapsed := ""
-	if !result.Started.IsZero() {
-		elapsed = fmt.Sprintf(" · %ds", int(time.Since(result.Started).Seconds()))
-	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("51")).Render(frame + " " + label + elapsed)
 }

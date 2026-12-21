@@ -48,10 +48,6 @@ func newFixture(t *testing.T) ptyFixture {
 provider = "generic"
 command = %q
 args = []
-
-[agent.prompts]
-overall = "Overall {{overall_diff}}"
-detail = "Detail {{overall_diff}} {{selection}} {{selected_diff}}"
 `, agent)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -91,31 +87,78 @@ func TestPTYStartupShowsReviewLayoutAndQuit(t *testing.T) {
 	}
 }
 
-func TestPTYAnalysisStreamsAndNarrowLayout(t *testing.T) {
+// A phase branch with a walkthrough in ~/.cache/tmp opens diffed against its
+// ticket branch with each file's note in the notes pane; b diffs it against
+// main instead, which brings back the earlier phase's file. Run in the narrow
+// layout, where the notes pane is a strip at the bottom.
+func TestPTYPhaseNotesAndDiffBaseToggleInNarrowLayout(t *testing.T) {
 	fixture := newFixture(t)
+	run(t, fixture.root, "git", "commit", "-am", "main change")
+	run(t, fixture.root, "git", "checkout", "-b", "ticket")
+	if err := os.WriteFile(filepath.Join(fixture.root, "phase1.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, fixture.root, "git", "add", "phase1.txt")
+	run(t, fixture.root, "git", "commit", "-m", "phase 1")
+	run(t, fixture.root, "git", "checkout", "-b", "ticket-phase-2")
+	if err := os.WriteFile(filepath.Join(fixture.root, "phase2.txt"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, fixture.root, "git", "add", "phase2.txt")
+	run(t, fixture.root, "git", "commit", "-m", "phase 2")
+	run(t, fixture.root, "git", "checkout", "main")
+
+	home := t.TempDir()
+	cache := filepath.Join(home, ".cache", "tmp")
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spec := `{"title": "Second phase", "phase": {"number": 2, "of": 2}, "base": "ticket", "head": "ticket-phase-2",
+"summary": "Adds phase two.", "files": {"phase2.txt": "phase-two-note"}}`
+	if err := os.WriteFile(filepath.Join(cache, "wt-phase-2-walkthrough.json"), []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	cmd := exec.Command(fixture.binary, "-config", fixture.config)
 	cmd.Dir = fixture.root
-	cmd.Env = append(os.Environ(), "PATH="+filepath.Dir(fixture.delta)+":"+os.Getenv("PATH"))
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+filepath.Dir(fixture.delta)+":"+os.Getenv("PATH"))
 	terminal, err := pty.Start(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer terminal.Close()
-	if err := pty.Setsize(terminal, &pty.Winsize{Cols: 70, Rows: 24}); err != nil {
+	if err := pty.Setsize(terminal, &pty.Winsize{Cols: 70, Rows: 30}); err != nil {
 		t.Fatal(err)
 	}
-	_ = readUntil(t, terminal, "DIFF", 3*time.Second)
-	if _, err := terminal.Write([]byte("a")); err != nil {
+	// The working tree is clean, so wait for the notes pane title instead of
+	// delta output.
+	_ = readUntil(t, terminal, "Phase notes", 3*time.Second)
+	if _, err := terminal.Write([]byte("]")); err != nil { // worktree → branch selector
 		t.Fatal(err)
 	}
-	output := readUntil(t, terminal, "analysis-output", 3*time.Second)
-	if !strings.Contains(output, "analysis-output") {
-		t.Fatalf("analysis output missing:\n%s", output)
+	_ = readUntil(t, terminal, "ticket-phase-2", 3*time.Second)
+	for i := 0; i < 2; i++ { // main, ticket, ticket-phase-2
+		if _, err := terminal.Write([]byte("j")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond) // one write per key, so each arrives as its own key press
 	}
+	if _, err := terminal.Write([]byte{13}); err != nil { // enter
+		t.Fatal(err)
+	}
+	_ = readUntil(t, terminal, "phase-two-note", 3*time.Second)
+
+	if _, err := terminal.Write([]byte("b")); err != nil { // diff against main
+		t.Fatal(err)
+	}
+	_ = readUntil(t, terminal, "phase1.txt", 3*time.Second)
+
 	if _, err := terminal.Write([]byte("q")); err != nil {
 		t.Fatal(err)
 	}
-	_ = cmd.Wait()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("lazydiff exit: %v", err)
+	}
 }
 
 func TestPTYCheckFileCommitFlow(t *testing.T) {

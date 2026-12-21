@@ -5,75 +5,54 @@ import (
 	"testing"
 )
 
-func testSources(overall, detail string) Sources {
-	return Sources{
-		Overall:       overall,
-		Detail:        detail,
-		CommitMessage: "{{staged_diff}}",
-		PRDescription: "{{branch_diff}}",
-	}
-}
-
-func TestParseAndRenderTemplates(t *testing.T) {
-	templates, err := Parse(testSources(
-		"Repo={{repository}} Mode={{mode}}\n{{overall_diff}}",
-		"Target={{selection}}\n{{overall_diff}}\nSelected={{selected_diff}}",
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := Context{
-		Repository:   "/tmp/repo",
-		Mode:         "working tree / HEAD",
-		OverallDiff:  "diff --git a/a.go b/a.go\n{{literal}}\n",
-		Selection:    "a.go hunk 1",
-		SelectedDiff: "@@ -1 +1 @@\n-old\n+new\n",
-	}
-	overall, err := templates.RenderOverall(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(overall, "/tmp/repo") || !strings.Contains(overall, "{{literal}}") {
-		t.Fatalf("overall = %q", overall)
-	}
-	detail, err := templates.RenderDetail(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(detail, "a.go hunk 1") || !strings.Contains(detail, "+new") {
-		t.Fatalf("detail = %q", detail)
-	}
+func testSources(commitMessage, prDescription string) Sources {
+	return Sources{CommitMessage: commitMessage, PRDescription: prDescription}
 }
 
 func TestParseRejectsUnknownPlaceholder(t *testing.T) {
-	_, err := Parse(testSources("{{unknown}} {{overall_diff}}", "{{overall_diff}} {{selection}} {{selected_diff}}"))
+	_, err := Parse(testSources("{{unknown}} {{staged_diff}}", "{{branch_diff}}"))
 	if err == nil || !strings.Contains(err.Error(), "placeholder") {
 		t.Fatalf("error = %v", err)
 	}
 }
 
-func TestParseRejectsMissingRequiredFields(t *testing.T) {
-	_, err := Parse(testSources("{{repository}}", "{{overall_diff}} {{selection}} {{selected_diff}}"))
-	if err == nil || !strings.Contains(err.Error(), "overall_diff") {
-		t.Fatalf("error = %v", err)
-	}
-	_, err = Parse(testSources("{{overall_diff}}", "{{overall_diff}} {{selection}}"))
+func TestParseRejectsRemovedExplainerPlaceholders(t *testing.T) {
+	_, err := Parse(testSources("{{staged_diff}} {{selected_diff}}", "{{branch_diff}}"))
 	if err == nil || !strings.Contains(err.Error(), "selected_diff") {
 		t.Fatalf("error = %v", err)
 	}
 }
 
+func TestParseRejectsMissingPRDescriptionRequiredField(t *testing.T) {
+	_, err := Parse(testSources("{{staged_diff}}", "{{branch}}"))
+	if err == nil || !strings.Contains(err.Error(), "branch_diff") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
 func TestParseRejectsMalformedTemplate(t *testing.T) {
-	_, err := Parse(testSources("{{overall_diff}", "{{overall_diff}} {{selection}} {{selected_diff}}"))
+	_, err := Parse(testSources("{{staged_diff}", "{{branch_diff}}"))
 	if err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Fatalf("error = %v", err)
 	}
 }
 
+func TestRenderKeepsLiteralBracesInDiffText(t *testing.T) {
+	templates, err := Parse(testSources("Repo={{repository}}\n{{staged_diff}}", "{{branch_diff}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := templates.RenderCommitMessage(Context{Repository: "/tmp/repo", StagedDiff: "+x := \"{{literal}}\"\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "/tmp/repo") || !strings.Contains(out, "{{literal}}") {
+		t.Fatalf("commit prompt = %q", out)
+	}
+}
+
 func TestRenderCommitMessageAndPRDescription(t *testing.T) {
 	templates, err := Parse(Sources{
-		Overall:       "{{overall_diff}}",
-		Detail:        "{{overall_diff}} {{selection}} {{selected_diff}}",
 		CommitMessage: "Ticket={{ticket}}\n{{staged_diff}}",
 		PRDescription: "Branch={{branch}} Base={{base_branch}}\n{{branch_diff}}",
 	})
@@ -105,8 +84,6 @@ func TestRenderCommitMessageAndPRDescription(t *testing.T) {
 
 func TestParseRejectsMissingCommitMessageRequiredField(t *testing.T) {
 	_, err := Parse(Sources{
-		Overall:       "{{overall_diff}}",
-		Detail:        "{{overall_diff}} {{selection}} {{selected_diff}}",
 		CommitMessage: "no placeholder here",
 		PRDescription: "{{branch_diff}}",
 	})

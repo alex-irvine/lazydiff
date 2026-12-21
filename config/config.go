@@ -28,8 +28,6 @@ type AgentConfig struct {
 }
 
 type PromptConfig struct {
-	Overall       string
-	Detail        string
 	CommitMessage string
 	PRDescription string
 }
@@ -54,8 +52,6 @@ type fileAgentConfig struct {
 }
 
 type filePromptConfig struct {
-	Overall       *string `toml:"overall"`
-	Detail        *string `toml:"detail"`
 	CommitMessage *string `toml:"commit_message"`
 	PRDescription *string `toml:"pr_description"`
 }
@@ -67,17 +63,13 @@ type filePRConfig struct {
 var placeholderPattern = regexp.MustCompile(`\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}`)
 
 var allowedPlaceholders = map[string]struct{}{
-	"repository":     {},
-	"mode":           {},
-	"overall_diff":   {},
-	"change_context": {},
-	"selection":      {},
-	"selected_diff":  {},
-	"staged_diff":    {},
-	"branch_diff":    {},
-	"ticket":         {},
-	"branch":         {},
-	"base_branch":    {},
+	"repository":  {},
+	"mode":        {},
+	"staged_diff": {},
+	"branch_diff": {},
+	"ticket":      {},
+	"branch":      {},
+	"base_branch": {},
 }
 
 func Default() Config {
@@ -89,8 +81,6 @@ func Default() Config {
 			ReadOnly:           true,
 			AllowExternalTools: false,
 			Prompts: PromptConfig{
-				Overall:       defaultOverallPrompt,
-				Detail:        defaultDetailPrompt,
 				CommitMessage: defaultCommitMessagePrompt,
 				PRDescription: defaultPRDescriptionPrompt,
 			},
@@ -144,12 +134,6 @@ func Load(path string) (Config, error) {
 	if overlay.AllowExternalTools != nil {
 		cfg.Agent.AllowExternalTools = *overlay.AllowExternalTools
 	}
-	if overlay.Prompts.Overall != nil {
-		cfg.Agent.Prompts.Overall = *overlay.Prompts.Overall
-	}
-	if overlay.Prompts.Detail != nil {
-		cfg.Agent.Prompts.Detail = *overlay.Prompts.Detail
-	}
 	if overlay.Prompts.CommitMessage != nil {
 		cfg.Agent.Prompts.CommitMessage = *overlay.Prompts.CommitMessage
 	}
@@ -171,12 +155,6 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Agent.Command) == "" {
 		return errors.New("agent command must not be empty")
-	}
-	if err := validateTemplate("overall", c.Agent.Prompts.Overall, "overall_diff"); err != nil {
-		return err
-	}
-	if err := validateTemplate("detail", c.Agent.Prompts.Detail, "selection", "selected_diff"); err != nil {
-		return err
 	}
 	if err := validateTemplate("commit_message", c.Agent.Prompts.CommitMessage, "staged_diff"); err != nil {
 		return err
@@ -222,34 +200,6 @@ func validateTemplate(name, source string, required ...string) error {
 	}
 	return nil
 }
-
-const defaultOverallPrompt = `You are explaining why a Git change exists, in read-only mode.
-
-Repository: {{repository}}
-Diff mode: {{mode}}
-
-Overall diff:
-{{overall_diff}}
-
-Explain the concrete problem this change addresses, why the changed behavior is needed, and how the main pieces work together to achieve it. Lead with the motivation, using specific evidence from the diff. Distinguish inferred intent from facts; if the motivation is unclear, say so rather than inventing it.
-
-This is an explanation, not a code review. Do not add security assessments, risk lists, testing gaps, style notes, recommendations, or review verdicts. Use short paragraphs or a few bullets, without review-style sections. Keep the whole answer under 250 words. Return Markdown. Do not modify files, run mutating commands, use network access, or use MCP tools.`
-
-const defaultDetailPrompt = `You are explaining why one file changed as part of a larger Git change, in read-only mode.
-
-Repository: {{repository}}
-Diff mode: {{mode}}
-File in view: {{selection}}
-
-The wider change this file belongs to, as background — read it to understand the intent, but do not review or explain any file other than {{selection}}:
-{{change_context}}
-
-Diff for {{selection}}:
-{{selected_diff}}
-
-Explain why {{selection}} needed to change. Lead with the concrete problem or motivation, then explain the changed behavior and how it contributes to the wider change. Name specific related files or functions only to explain this file's role. Distinguish inferred intent from facts; if the motivation is unclear, say so rather than inventing it.
-
-This is an explanation, not a code review. Do not review the other files or add security assessments, risk lists, testing gaps, style notes, recommendations, or review verdicts. Use short paragraphs or a few bullets, without review-style sections. Keep the whole answer under 250 words. Return Markdown. Do not modify files, run mutating commands, use network access, or use MCP tools.`
 
 const defaultTicketPattern = `(?:^|[-/_])([0-9a-z]{6,10})(?:[-_]|$)`
 

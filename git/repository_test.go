@@ -250,7 +250,7 @@ func TestSnapshotBranchDiffAgainstDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := r.SnapshotBranch(context.Background(), "feature")
+	snapshot, err := r.SnapshotBranch(context.Background(), "feature", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestSnapshotBranchViaFakeRunner(t *testing.T) {
 		"-C /repo symbolic-ref --quiet --short refs/remotes/origin/HEAD": []byte("origin/main\n"),
 		"-C /repo diff --no-color --binary origin/main...feature":        []byte("diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n"),
 	}}}
-	snapshot, err := r.SnapshotBranch(context.Background(), "feature")
+	snapshot, err := r.SnapshotBranch(context.Background(), "feature", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func TestWorktreeSnapshotRunsDiffFromWorktreeDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir)
+	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -371,7 +371,7 @@ func TestWorktreeSnapshotExcludesMainDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir)
+	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +398,7 @@ func TestWorktreeSnapshotIncludesUntrackedInWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir)
+	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,5 +417,93 @@ func TestWorktreesEmptyOutput(t *testing.T) {
 	}
 	if len(worktrees) != 1 {
 		t.Fatalf("expected 1 worktree, got %v", worktrees)
+	}
+}
+
+// ticketAndPhaseRepo builds main → ticket (phase 1's file merged) → phase-2
+// (one more file), the shape a ticket branch with stacked phases has.
+func ticketAndPhaseRepo(t *testing.T) string {
+	t.Helper()
+	dir := testRepo(t)
+	runGit(t, dir, "checkout", "-b", "ticket")
+	if err := os.WriteFile(filepath.Join(dir, "phase1.txt"), []byte("phase one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "phase1.txt")
+	runGit(t, dir, "commit", "-m", "phase 1")
+	runGit(t, dir, "checkout", "-b", "ticket-phase-2")
+	if err := os.WriteFile(filepath.Join(dir, "phase2.txt"), []byte("phase two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "phase2.txt")
+	runGit(t, dir, "commit", "-m", "phase 2")
+	runGit(t, dir, "checkout", "main")
+	return dir
+}
+
+func TestSnapshotBranchAgainstTicketBranchShowsOnlyThePhase(t *testing.T) {
+	dir := ticketAndPhaseRepo(t)
+	r, err := Open(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := r.SnapshotBranch(context.Background(), "ticket-phase-2", "ticket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(snapshot.RawDiff, "phase2.txt") || strings.Contains(snapshot.RawDiff, "phase1.txt") {
+		t.Fatalf("diff against the ticket branch should hold only phase2.txt:\n%s", snapshot.RawDiff)
+	}
+	if snapshot.Base != "ticket...ticket-phase-2" {
+		t.Fatalf("base = %q", snapshot.Base)
+	}
+	againstMain, err := r.SnapshotBranch(context.Background(), "ticket-phase-2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(againstMain.RawDiff, "phase1.txt") || againstMain.ID == snapshot.ID {
+		t.Fatalf("diff against main should also hold phase1.txt:\n%s", againstMain.RawDiff)
+	}
+}
+
+func TestSnapshotBranchFallsBackToOriginForATicketBranchMissingLocally(t *testing.T) {
+	r := Repository{Root: "/repo", runner: fakeRunner{outputs: map[string][]byte{
+		"-C /repo rev-parse --verify --quiet origin/ticket^{commit}": []byte("abc\n"),
+		"-C /repo diff --no-color --binary origin/ticket...phase":    []byte("diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n"),
+	}}}
+	snapshot, err := r.SnapshotBranch(context.Background(), "phase", "ticket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Base != "origin/ticket...phase" {
+		t.Fatalf("base = %q", snapshot.Base)
+	}
+}
+
+func TestSnapshotBranchReportsAMissingTicketBranch(t *testing.T) {
+	r := Repository{Root: "/repo", runner: fakeRunner{outputs: map[string][]byte{}}}
+	if _, err := r.SnapshotBranch(context.Background(), "phase", "ticket"); err == nil || !strings.Contains(err.Error(), "ticket not found") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestWorktreeSnapshotAgainstTicketBranchShowsOnlyThePhase(t *testing.T) {
+	dir := ticketAndPhaseRepo(t)
+	wtDir := filepath.Join(t.TempDir(), "wt")
+	runGit(t, dir, "worktree", "add", wtDir, "ticket-phase-2")
+	r, err := Open(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := r.WorktreeSnapshot(context.Background(), wtDir, "ticket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(snapshot.RawDiff, "phase2.txt") || strings.Contains(snapshot.RawDiff, "phase1.txt") {
+		t.Fatalf("diff against the ticket branch should hold only phase2.txt:\n%s", snapshot.RawDiff)
+	}
+	branch, err := r.WorktreeBranch(context.Background(), wtDir)
+	if err != nil || branch != "ticket-phase-2" {
+		t.Fatalf("branch = %q, err = %v", branch, err)
 	}
 }
